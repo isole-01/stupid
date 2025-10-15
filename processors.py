@@ -3,6 +3,7 @@ import datetime
 import os
 import tempfile
 import threading
+from transformers.processing_utils import ProcessorMixin
 
 import einops
 import muspy
@@ -15,6 +16,7 @@ from joblib import Parallel, delayed, parallel_backend
 from symusic import Synthesizer, dump_wav
 from tqdm import tqdm
 from transformers import ClapModel, ClapProcessor
+from torch.nn.utils.rnn import pad_sequence
 
 from audiobox_aesthetics.infer import initialize_predictor
 from util import crop_sm, sm_seconds
@@ -35,16 +37,42 @@ class RewardManager:
         self.global_reward_step = 0
 
     def __call__(self, completions, prompts, return_records=False, **kwargs,):
-        # Render completions
-        prompt_and_completions = torch.cat([torch.Tensor(prompts), completions.cpu()], dim=1).to(torch.long)
+        # Prefer id lists that TRL passes in kwargs; fall back to positional args.
+        comp_ids = kwargs.get("completion_ids_list",
+                kwargs.get("completion_ids", completions))
+        prompt_ids = kwargs.get("prompt_token_ids",
+                    kwargs.get("prompt_ids", prompts))
+
+        # Guard: must be IDs, not decoded strings
+        if isinstance(comp_ids, list) and comp_ids and isinstance(comp_ids[0], str):
+            raise ValueError("RewardManager expected completion ids but got strings. Make sure TRL passes completion_ids or completion_ids_list.")
+        if isinstance(prompt_ids, list) and prompt_ids and isinstance(prompt_ids[0], str):
+            raise ValueError("RewardManager expected prompt ids but got strings.")
+
+        # Convert each example to 1D long tensors
+        comp_list   = [torch.tensor(x, dtype=torch.long) for x in comp_ids]
+        prompt_list = [torch.tensor(x, dtype=torch.long) for x in prompt_ids]
+
+        # Concatenate per-sample (prompts + completions), then pad to a batch
+        seqs = [torch.cat([p, c], dim=0) for p, c in zip(prompt_list, comp_list)]
+        lengths = [len(s) for s in seqs]
+
+        # Use your tokenizer’s pad id if you have it; default to 0
+        PAD = kwargs.get("pad_token_id", 0)
+        padded = pad_sequence(seqs, batch_first=True, padding_value=PAD)  # [B, T_max]
+
+        # Slice back to true lengths for each record so downstream tokenizers
+        # don’t have to deal with PADs (keeps your existing processors unchanged)
+        seq_rows = [padded[i, :lengths[i]] for i in range(len(seqs))]
 
         records = [{
-            "completion": completion, 
-            "prompt": prompt, 
-            "prompt_and_completion": prompt_and_completion,
-            "normalized_rewards":{}, 
+            "completion": completion,
+            "prompt": prompt,
+            "prompt_and_completion": pac,  # 1D tensor per sample, no padding
+            "normalized_rewards": {},
             "reward_step": self.global_reward_step,
-            } for completion, prompt, prompt_and_completion in zip(completions, prompts,prompt_and_completions)]
+        } for completion, prompt, pac in zip(completions, prompts, seq_rows)]
+
 
         # add index
         records = [{"idx": i, **record} for i, record in enumerate(records)]
@@ -58,10 +86,14 @@ class RewardManager:
             time_taken.append((processor.__class__.__name__, end-start))
         print(f"Time taken for each processor: {time_taken}")
 
-        # compute total reward
         for record in records:
-            record["reward"] = sum([record["normalized_rewards"].get(key, 0) * self.reward_weights[key] for key in self.reward_weights.keys()]) / sum(self.reward_weights.values())
-            record["reward_weights"] = self.reward_weights
+            # record["reward"] = sum([record["normalized_rewards"].get(key, 0) * self.reward_weights[key] for key in self.reward_weights.keys()]) / sum(self.reward_weights.values())
+            # record["reward_weights"] = self.reward_weights
+
+            num = sum(record["normalized_rewards"][k] * w
+                for k, w in self.reward_weights.items())
+            den = sum(abs(w) for w in self.reward_weights.values()) or 1.0
+            record["reward"] = num / den
 
         if return_records:
             return records
@@ -89,7 +121,9 @@ class RewardManager:
         # Save MIDI files
         os.makedirs(f"{output_dir}/midi/{step}", exist_ok=True)
         for i in range(len(records)):
-            records[i]["sm"].dump_midi(f"{output_dir}/midi/{step}/reward={records[i]["reward"]}_{records[i]["idx"]}.mid")
+            records[i]["sm"].dump_midi(
+                f"{output_dir}/midi/{step}/reward={records[i]['reward']}_{records[i]['idx']}.mid")
+
         
         # Save audio files periodically
         if save_audio:
@@ -97,7 +131,7 @@ class RewardManager:
             for i in range(len(records)):
                 try:
                     dump_wav(
-                        f"{output_dir}/audio/{step}/reward={records[i]["reward"]}_{records[i]["idx"]}.wav", 
+                        f"{output_dir}/audio/{step}/reward={records[i]['reward']}_{records[i]['idx']}.wav", 
                         records[i]["audio"], 
                         records[i]["sample_rate"], 
                         use_int16=True
@@ -114,36 +148,6 @@ class Processor:
         '''
         raise NotImplementedError
 
-class ScaleConsistencyReward(Processor):
-
-    def get_scale_consistency(self,midi_path):
-        """
-        Calculate scale consistency for a given record.
-        
-        Args:
-            record: A dictionary containing the MIDI data and other information
-            
-        Returns:
-            A float representing the scale consistency score
-        """
-        # Extract the MIDI data from the record
-        # 
-        sm = symusic.Score(midi_path)
-        # see if non drum track exists
-        non_drum_tracks = [track for track in sm.tracks if not track.is_drum]
-        if len(non_drum_tracks) == 0:
-            return 1.0
-        else:
-            midi_data = muspy.read_midi(midi_path)
-            return muspy.scale_consistency(midi_data)
-
-    def __call__(self, records):
-        for record in records:
-            with tempfile.NamedTemporaryFile(suffix=".mid") as f:
-                record["sm"].dump_midi(f.name)
-                record["scale_consistency"] = self.get_scale_consistency(f.name)
-                record["normalized_rewards"]["scale_consistency"] = record["scale_consistency"]
-        return records
         
 class AudioBoxAesRewardProcessor(Processor):
     def __init__(self,):
@@ -268,7 +272,18 @@ class SymusicSynthProcessor(Processor):
             # add audio duration
             record["audio_duration"] = record["audio"].shape[1] / self.sample_rate
         return records
+class ShortClipPenalty(Processor):
+    def __init__(self, threshold_seconds=4.0, key="short_penalty"):
+        self.threshold_seconds = float(threshold_seconds)
+        self.key = key
 
+    def __call__(self, records):
+        for r in records:
+            dur = float(r["audio_duration"])
+            # 0 when >= threshold; grows to 1 as duration → 0
+            penalty = max(0.0, 1.0 - dur / self.threshold_seconds)
+            r["normalized_rewards"][self.key] = penalty
+        return records
 class TinySoundfontSynthProcessor(Processor):
     def __init__(self, soundfont_path, sample_rate, max_duration_seconds,):
         """
@@ -347,251 +362,76 @@ class TinySoundfontSynthProcessor(Processor):
                 record["audio_duration"] = record["audio"].shape[1] / self.sample_rate
         return records
 
-class TrackPromptAdherenceRewardProcessor(Processor):
-    def __call__(self, records):
-        for record in records:
-            try:
-                # Extract prompt tokens before the first Track_None
-                record["head"] = record["prompt_and_completion_tokens"][:record["prompt_and_completion_tokens"].index("Track_None")]
-                
-                # Count program occurrences in prompt
-                prompt_histogram = {}
-                for token in record["head"]:
-                    if token.startswith("Program_"):
-                        prompt_histogram[token] = prompt_histogram.get(token, 0) + 1
-                
-                # Count program occurrences in MIDI output
-                output_histogram = {}
-                for track in record["sm"].tracks:
-                    if len(track.notes)> 0:
-                        program = f"Program_Drums" if track.is_drum else f"Program_{track.program}"
-                        output_histogram[program] = output_histogram.get(program, 0) + 1
-                
-                # Calculate Frequency-Weighted IoU
-                all_programs = set(prompt_histogram) | set(output_histogram)
-                intersection = sum(min(prompt_histogram.get(p, 0), output_histogram.get(p, 0)) for p in all_programs)
-                union = sum(max(prompt_histogram.get(p, 0), output_histogram.get(p, 0)) for p in all_programs)
-                
-                freq_weighted_iou = intersection / union if union > 0 else 0.0
-                record["freq_weighted_iou_tracks"] = freq_weighted_iou
-                record["normalized_rewards"]["programs_iou"] = freq_weighted_iou
-                
-                # Store original set-based IoU for comparison
-                record["head_tracks"] = set(prompt_histogram)
-                record["body_tracks"] = set(output_histogram)
-                record["set_iou_tracks"] = (
-                    len(record["head_tracks"] & record["body_tracks"]) / 
-                    len(record["head_tracks"] | record["body_tracks"])
-                ) if record["head_tracks"] | record["body_tracks"] else 0.0
-                
-            except Exception as e:
-                print(f"Failed to compute Frequency-Weighted IoU for record {record['idx']}: {str(e)}")
-        
-        return records
-
-class ProgramPromptAdherenceRewardProcessor(Processor):
-    def __call__(self, records):
-        for record in records:
-            try:
-                # split tokens into head body
-                # head is everything before the first bar token
-                head = record["prompt_and_completion_tokens"][:record["prompt_and_completion_tokens"].index("Bar_None")]
-                # body is everything after the first bar token
-                body = record["prompt_and_completion_tokens"][record["prompt_and_completion_tokens"].index("Bar_None")+1:]
-                # head programs are everything that starts with Program_
-                record["head_programs"] = set([x for x in head if x.startswith("Program_")])
-                # body programs are everything that starts with Program_
-                record["body_programs"] = set([x for x in body if x.startswith("Program_")])
-
-                record["intersection_over_union_programs"] = len(record["head_programs"].intersection(record["body_programs"])) / len(record["head_programs"].union(record["body_programs"]))
-                record["normalized_rewards"]["programs_iou"] = record["intersection_over_union_programs"]
-            except:
-                print(f"Couldnt compute program intersection over union with prompt programs for record {record['idx']}")
-        return records
-
-from transformers import ClapModel, ClapProcessor
-
-class CLAPPromptRewardProcessor(Processor):
-
-    def __init__(self, sample_rate, target_prompt, k):
-        self.clap_model = ClapModel.from_pretrained("laion/larger_clap_music").to(0)
-        self.clap_processor = ClapProcessor.from_pretrained("laion/larger_clap_music")
-
-        # get text prompt features
-        inputs = self.clap_processor(text=target_prompt, return_tensors="pt").to(0)
-        self.text_embed = self.clap_model.get_text_features(**inputs).detach()
-        self.sample_rate = sample_rate
-        self.k = k
-
-    def get_clap_features(self,audio_samples):
-        audio_samples = [audio_samples[i].mean(0) for i in range(len(audio_samples))]
-        inputs = self.clap_processor(audios=audio_samples, return_tensors="pt", sampling_rate=self.sample_rate).to(0)
-        audio_embed = self.clap_model.get_audio_features(**inputs)
-        return audio_embed
-
-    def get_clap_text_features(self,prompt):
-        inputs = self.clap_processor(text=prompt, return_tensors="pt").to(0)
-        text_embed = self.clap_model.get_text_features(**inputs)
-        return text_embed
-
-    def score_clap(self, audio):
-        audio_embed = self.get_clap_features(audio)
-        # get cosine similarity to text prompt
-        scores = torch.nn.functional.cosine_similarity(audio_embed, self.text_embed)
-        return scores
-    
-    def __call__(self, records):
-        # first get audio
-        audio = [record["audio"] for record in records]
-        scores = self.score_clap(audio)
-        
-        # rescale from -1 to 1 to 0-1
-        norm_scores = (scores + 1) / 2 
-        
-        # Apply rewards to records
-        for i, record in enumerate(records):
-            record["normalized_rewards"]["clap"] = norm_scores[i].item()
-            record["clap_score_raw"] = scores[i].item()
-        
-        return records
-
-class CLAPZeroShotClassificationRewardProcessor(Processor):
-    def __init__(self, sample_rate, target_prompt, reference_prompts, temperature):
-        self.clap_model = ClapModel.from_pretrained("laion/larger_clap_general").to(0)
-        self.clap_processor = ClapProcessor.from_pretrained("laion/larger_clap_general")
-
-        prompts = [target_prompt] + reference_prompts
-        # get text prompt features
-        self.text_embeds = []
-        for prompt in prompts:
-            inputs = self.clap_processor(text=prompt, return_tensors="pt").to(0)
-            self.text_embeds.append(self.clap_model.get_text_features(**inputs).detach())
-        self.sample_rate = sample_rate
-        self.temperature = temperature
-
-    def get_clap_features(self,audio_samples):
-        audio_samples = [audio_samples[i].mean(0) for i in range(len(audio_samples))]
-        inputs = self.clap_processor(audios=audio_samples, return_tensors="pt", sampling_rate=self.sample_rate).to(0)
-        audio_embed = self.clap_model.get_audio_features(**inputs)
-        return audio_embed
-
-    def get_clap_text_features(self,prompt):
-        inputs = self.clap_processor(text=prompt, return_tensors="pt").to(0)
-        text_embed = self.clap_model.get_text_features(**inputs)
-        return text_embed
-
-    def score_clap(self, audio):
-        audio_embed = self.get_clap_features(audio).detach()
-        # get softmax over all text prompts
-        # get cosine similarity to text prompt
-        scores = torch.nn.functional.cosine_similarity(audio_embed, torch.stack(self.text_embeds), dim=-1)
-        # get softmax
-        scores = torch.nn.functional.softmax(scores / self.temperature, dim=0).T
-        return scores
-    
-    def __call__(self, records):
-        # first get audio
-        audio = [record["audio"] for record in records]
-        raw_scores = self.score_clap(audio)
-
-
-        # Apply rewards to records
-        for i, record in enumerate(records):
-            # save raw scores
-            record["clap_score_raw"] = raw_scores[i].cpu().numpy()
-            record["normalized_rewards"]["clap_clf"] = raw_scores[i][0].item()
-        
-        return records
-
-class PamRewardProcessor(Processor):
-    def __init__(self, sample_rate, prompt_configs ,temperature):
-        self.clap_model = ClapModel.from_pretrained("laion/larger_clap_general").to(0)
-        self.clap_processor = ClapProcessor.from_pretrained("laion/larger_clap_general")
-
-        self.prompt_configs = prompt_configs
-        # make list of all positive and negative prompts
-        prompts_positive = []
-        prompts_negative = []
-        for prompt_config in prompt_configs:
-            prompts_positive.append(prompt_config["positive"])
-            prompts_negative.append(prompt_config["negative"])
-
-        # Process all positives, then all negatives
-        prompts = prompts_positive + prompts_negative
-        # get text prompt features
-        self.text_embeds = []
-        for prompt in prompts:
-            inputs = self.clap_processor(text=prompt, return_tensors="pt").to(0)
-            self.text_embeds.append(self.clap_model.get_text_features(**inputs).detach())
-        self.text_embeds = torch.stack(self.text_embeds)[:,0,:]
-        self.sample_rate = sample_rate
-        self.temperature = temperature
-
-    def get_clap_features(self,audio_samples):
-        audio_samples = [audio_samples[i].mean(0) for i in range(len(audio_samples))]
-        inputs = self.clap_processor(audios=audio_samples, return_tensors="pt", sampling_rate=self.sample_rate).to(0)
-        audio_embed = self.clap_model.get_audio_features(**inputs)
-        return audio_embed
-
-    def get_clap_text_features(self,prompt):
-        inputs = self.clap_processor(text=prompt, return_tensors="pt").to(0)
-        text_embed = self.clap_model.get_text_features(**inputs)
-        return text_embed
-
-    def score_clap(self, audio):
-        '''
-        takes audio and returns a list of dicts with scores for each pam prompt
-        '''
-        audio_embed = self.get_clap_features(audio).detach()
-        n_audio = len(audio)
-        n_prompts = len(self.prompt_configs)
-    
-        scores = audio_embed @ self.text_embeds.T  # Shape: [n_audio, n_prompts*2
-          # Split scores into positive and negative parts
-        pos_scores = scores[:, :n_prompts]  # First half are positives
-        neg_scores = scores[:, n_prompts:]  # Second half are negatives
-        
-        # Stack them for softmax calculation
-        paired_scores = torch.stack([pos_scores, neg_scores], dim=-1)  # Shape: [n_audio, n_prompts, 2]
-        
-        # Apply softmax along the last dimension (positive vs negative)
-        probabilities = torch.nn.functional.softmax(paired_scores / self.temperature, dim=-1)
-        
-        # Extract the probability of the positive class
-        pos_probs = probabilities[..., 0]  # Shape: [n_audio, n_prompts]
-        
-        assert pos_probs.shape[1] == len(self.prompt_configs)
-        assert pos_probs.shape[0] == len(audio)
-        
-        score_records = []
-        for audio_idx in range(n_audio):
-            audio_scores = {}
-            for prompt_idx, prompt_config in enumerate(self.prompt_configs):
-                prompt = prompt_config["shorthand"]
-                audio_scores[prompt] = pos_probs[audio_idx, prompt_idx].item()
-            audio_scores["pam_avg"] = pos_probs[audio_idx, :].mean().item()
-            score_records.append(audio_scores)
-        return score_records
- 
-
-    def __call__(self, records):
-        audio = [record["audio"] for record in records]
-        scores = self.score_clap(audio)
-        for i in range(len(records)):
-            records[i]["normalized_rewards"] = {**records[i]["normalized_rewards"], **scores[i]}
-        return records
-    
-class DrumsAreHumanlyPlayableReward():
-    pass
-
-class DrumsDynamicsReward():
-    pass
-
-
 
                 
 
              
+class _HFLikeTokenizerShim:
+    def __init__(self, midi_tok):
+        self._midi_tok = midi_tok
+        if isinstance(midi_tok.vocab, list):
+            self.pad_token_id = midi_tok.token_to_idx["PAD_None"]
+            self.eos_token_id = midi_tok.token_to_idx["EOS_None"]
+            self.bos_token_id = midi_tok.token_to_idx["BOS_None"]
+        else:
+            self.pad_token_id = midi_tok.vocab["PAD_None"]
+            self.eos_token_id = midi_tok.vocab["EOS_None"]
+            self.bos_token_id = midi_tok.vocab["BOS_None"]
+        # TRL only checks that these exist; values can be any string label.
+        self.pad_token = "PAD_None"
+        self.eos_token = "EOS_None"
+        self.bos_token = "BOS_None"
+
+    def decode(self, ids, **kwargs):
+        # Return ONE STRING (space-separated tokens), not a list.
+        if isinstance(ids, torch.Tensor):
+            ids = ids.tolist()
+        tokens = self._midi_tok._ids_to_tokens(ids)  # -> List[str]
+        return " ".join(tokens)
+
+    def batch_decode(self, batch, **kwargs):
+        if isinstance(batch, torch.Tensor):
+            batch = batch.tolist()
+        return [self.decode(seq, **kwargs) for seq in batch]
+
+    def save_pretrained(self, path):
+        os.makedirs(path, exist_ok=True)
+
+class MidiTokenProcessor(ProcessorMixin):
+    attributes = ["tokenizer"]
+    model_input_names = ["input_ids", "attention_mask"]
+
+    def __init__(self, midi_tok):
+        self._midi_tok = midi_tok
+        self.tokenizer = _HFLikeTokenizerShim(midi_tok)  # TRL will read from here
+        self.pad_token_id = self.tokenizer.pad_token_id
+        self.eos_token_id = self.tokenizer.eos_token_id
+        self.bos_token_id = self.tokenizer.bos_token_id
+
+    def __call__(self, **kwargs):
+        text = kwargs.get("text") or kwargs.get("prompts") or kwargs.get("input_text")
+        if text is None:
+            raise ValueError(f"MidiTokenProcessor expected one of keys ['text','prompts','input_text'], got {list(kwargs.keys())}")
+
+        # normalize to batch
+        if isinstance(text, list) and (len(text) == 0 or isinstance(text[0], int)):
+            batch = [text]
+        else:
+            batch = text
+
+        max_len = max(len(s) for s in batch) if batch else 0
+        pad = self.pad_token_id
+
+        ids = [([pad] * (max_len - len(s))) + list(s) for s in batch]
+        mask = [([0]   * (max_len - len(s))) + [1] * len(s) for s in batch]
+
+        return {
+            "input_ids": torch.tensor(ids, dtype=torch.long),
+            "attention_mask": torch.tensor(mask, dtype=torch.long),
+        }
+
+    def save_pretrained(self, path):
+        os.makedirs(path, exist_ok=True)
 
 
 
